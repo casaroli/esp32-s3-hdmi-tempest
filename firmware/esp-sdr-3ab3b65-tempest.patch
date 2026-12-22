@@ -1,0 +1,483 @@
+diff --git a/main/common/burst_capture.h b/main/common/burst_capture.h
+index 2a9facc..68738da 100644
+--- a/main/common/burst_capture.h
++++ b/main/common/burst_capture.h
+@@ -42,6 +42,10 @@ static size_t wire_size(unsigned n, unsigned format) {
+     return format == 16 ? n * 2 : format == 20 ? packed_size(n) : n * 4;
+ }
+ 
++/* Local addition: when the capture was triggered (timer us, CPU cycle count at 240 MHz). */
++static int64_t capture_start_us;
++static uint32_t capture_start_cycles;
++
+ /* Pack n captured samples and send "DATA <n> <crc32> <us>" plus the payload. */
+ static bool burst_send_capture(unsigned n, unsigned format, uint32_t elapsed_us) {
+     size_t bytes = wire_size(n, format);
+@@ -51,6 +55,7 @@ static bool burst_send_capture(unsigned n, unsigned format, uint32_t elapsed_us)
+         pack_iq(n);
+     uint32_t crc = esp_rom_crc32_le(0, (const uint8_t *)IQ_BUFFER, bytes);
+     char h[96];
+-    snprintf(h, sizeof(h), "DATA %u %08" PRIx32 " %" PRIu32 "\n", n, crc, elapsed_us);
++    snprintf(h, sizeof(h), "DATA %u %08" PRIx32 " %" PRIu32 " %" PRId64 " %" PRIu32 "\n", n, crc, elapsed_us,
++             capture_start_us, capture_start_cycles);
+     return send_bytes(h, strlen(h)) && send_bytes(IQ_BUFFER, bytes);
+ }
+diff --git a/main/common/ring_capture.h b/main/common/ring_capture.h
+index 3c070a2..6a5aa16 100644
+--- a/main/common/ring_capture.h
++++ b/main/common/ring_capture.h
+@@ -18,8 +18,8 @@
+ #define RING_BANK_BASE 0x40820000u
+ #define RING_BANK_END  0x40840000u
+ #else
+-#define RING_BANKS     3u
+-#define RING_BANK_BASE 0x3fcb0000u /* banks 0..2; bank 3 holds ROM data */
++#define RING_BANKS     1u
++#define RING_BANK_BASE 0x3fcd0000u /* only the 64KB snapshot aperture; banks 0..1 (0x3fcb0000-0x3fcd0000) freed for BSS so PSRAM support fits */
+ #define RING_BANK_END  0x3fce0000u
+ #endif
+ #ifndef RING_BANK_STRIDE
+diff --git a/main/targets/esp32s3/receiver.c b/main/targets/esp32s3/receiver.c
+index 6b042aa..0cc9271 100644
+--- a/main/targets/esp32s3/receiver.c
++++ b/main/targets/esp32s3/receiver.c
+@@ -154,6 +154,12 @@ static unsigned probe_source, probe_clock, probe_adc = 4;
+ extern void rom_dac_rate_set(unsigned);
+ static bool probe_capture;
+ #endif
++static bool capture_quiet; /* skip the USB send, for rate measurement */
++/* The analog filter is saved/applied/restored over I2C on EVERY capture: 6 ROM I2C register
++ * transactions, which dominate a burst. Measured: 16380 samples is 0.205 ms of radio but
++ * 3.83 ms elapsed. During a fold the filter never changes, so FOLD4 applies it once around
++ * the whole loop and sets this to skip the per-burst work. */
++static bool capture_skip_filter;
+ static bool capture(unsigned n, unsigned divider, unsigned format) {
+     if (divider != 0 && divider != 1 && divider != 6) {
+         reply("ERR rate\n");
+@@ -167,7 +173,7 @@ static bool capture(unsigned n, unsigned divider, unsigned format) {
+     }
+ 
+     for (unsigned j = 0; j < n; j++) IQ_BUFFER[j] = 0xa5a0055au;
+-    rx_filter_apply();
++    if (!capture_skip_filter) rx_filter_apply();
+ #ifdef SAMPLE_RATE_PROBE
+     unsigned adc_saved = rom_chip_i2c_readReg(0x66, 0, 4);
+     if (probe_adc < 4) rom_chip_i2c_writeReg(0x66, 0, 4, (adc_saved & ~12u) | (probe_adc << 2));
+@@ -190,14 +196,19 @@ static bool capture(unsigned n, unsigned divider, unsigned format) {
+     if (probe_capture) ctrl = (ctrl & ~0x7ff38000u) | (probe_source << 20) | (probe_clock << 15);
+ #endif
+     REG_WRITE(0x60033d5c, ctrl);
++    portDISABLE_INTERRUPTS();
++    capture_start_us = esp_timer_get_time();
++    (void)REG_READ(0x60033d5c); /* let earlier writes finish, so the delay to the trigger is constant */
++    capture_start_cycles = esp_cpu_get_cycle_count();
+     REG_WRITE(0x60033d5c, ctrl | (1u << 19));
++    portENABLE_INTERRUPTS();
+     REG_WRITE(0x60033d5c, ctrl);
+     while (!(REG_READ(0x60033d5c) & (1u << 18)) && esp_timer_get_time() - start < 20000) {}
+     bool done = (REG_READ(0x60033d5c) & (1u << 18)) != 0;
+     uint32_t elapsed = esp_timer_get_time() - start;
+     REG_WRITE(0x60033d5c, 0);
+     REG_WRITE(SRAM_OWNER_REG, owner);
+-    rx_filter_restore();
++    if (!capture_skip_filter) rx_filter_restore();
+ #ifdef SAMPLE_RATE_PROBE
+     if (probe_adc < 4) rom_chip_i2c_writeReg(0x66, 0, 4, adc_saved);
+ #endif
+@@ -211,6 +222,7 @@ static bool capture(unsigned n, unsigned divider, unsigned format) {
+             return false;
+         }
+     }
++    if (capture_quiet) return true;
+     return burst_send_capture(n, format, elapsed);
+ }
+ 
+@@ -239,8 +251,9 @@ static void ring_send_capture(const ring_result_t *r, unsigned rate) {
+     }
+     char h[128];
+     snprintf(h, sizeof(h), "RINGDATA %" PRIu32 " %u %" PRIu32 " %" PRIu32 " %" PRIu32 " %08" PRIx32 "\n",
+-             r->units, ring_capture_rate_hz(rate), r->cap[0].count, r->units > 1 ? r->cap[1].count : 0,
+-             r->units > 2 ? r->cap[2].count : 0, crc);
++             r->units, ring_capture_rate_hz(rate), r->cap[0].count,
++             (RING_BANKS > 1 && r->units > 1) ? r->cap[(RING_BANKS > 1) ? 1 : 0].count : 0,
++             (RING_BANKS > 2 && r->units > 2) ? r->cap[(RING_BANKS > 2) ? 2 : 0].count : 0, crc);
+     reply(h);
+     for (unsigned u = 0; u < r->units; u++) {
+         const uint32_t *p = ring_capture_bank(r->cap[u].bank);
+@@ -452,6 +465,136 @@ static bool ring_command(const char *line) {
+ #define BURST_MAX_RATE 6
+ #include "burst_commands.h"
+ 
++/* ---- On-chip image accumulator (Option 1) ----
++ * Folds every captured sample's power into a phase-binned grid held in PSRAM,
++ * so thousands of snapshots integrate on-chip and only the small finished grid
++ * crosses USB. The phase is a Q32 fraction of the HDMI frame period: bin =
++ * (phase * nbins) >> 32. Per burst the host supplies the frame period (ps) for
++ * the start phase and the per-sample Q32 increment; both come from the host's
++ * refined pixel-clock fit. See engine.py / NOTES.md. */
++static uint64_t *acc_sum;  /* PSRAM: sum of per-sample power, one per bin */
++static uint32_t *acc_cnt;  /* PSRAM: samples folded, one per bin */
++static unsigned acc_nbins;
++
++static bool accum_alloc(unsigned nbins) {
++    if (nbins == acc_nbins && acc_sum && acc_cnt) return true;
++    heap_caps_free(acc_sum);
++    heap_caps_free(acc_cnt);
++    acc_sum = heap_caps_malloc((size_t)nbins * sizeof(uint64_t), MALLOC_CAP_SPIRAM);
++    acc_cnt = heap_caps_malloc((size_t)nbins * sizeof(uint32_t), MALLOC_CAP_SPIRAM);
++    if (!acc_sum || !acc_cnt) {
++        heap_caps_free(acc_sum);
++        heap_caps_free(acc_cnt);
++        acc_sum = NULL;
++        acc_cnt = NULL;
++        acc_nbins = 0;
++        return false;
++    }
++    acc_nbins = nbins;
++    memset(acc_sum, 0, (size_t)nbins * sizeof(uint64_t));
++    memset(acc_cnt, 0, (size_t)nbins * sizeof(uint32_t));
++    return true;
++}
++
++/* Fold one snapshot of n raw 10-bit I/Q words from IQ_BUFFER into the grid.
++ * Consecutive samples land in the same or adjacent bins (a burst covers ~1% of
++ * a frame), so the scattered PSRAM writes stay cache-local. */
++static void accum_fold(unsigned n, unsigned nbins, uint32_t phase, uint32_t inc) {
++    uint64_t *sum = acc_sum;
++    uint32_t *cnt = acc_cnt;
++    for (unsigned j = 0; j < n; j++) {
++        uint32_t w = IQ_BUFFER[j];
++        int iv = (int)(w & 0x3ffu) - 512;
++        int qv = (int)((w >> 10) & 0x3ffu) - 512;
++        uint32_t bin = (uint32_t)(((uint64_t)phase * nbins) >> 32);
++        sum[bin] += (uint32_t)(iv * iv + qv * qv);
++        cnt[bin] += 1u;
++        phase += inc;
++    }
++}
++
++/* ---- 4-point spectral fold (calibration-free image) ----
++ * Per hop of 4 samples: a 4-point DFT (adds only, twiddles +-1/+-j), |X[k]|^2
++ * for k=0..3, folded into an image grid keyed by HDMI frame phase. Two halves
++ * (even/odd bursts) let the host run engine.py's split-half SVD denoiser. The
++ * 10-bit I/Q fields are two's complement, so sign-extend them (the old ACCUM
++ * decoded them as offset binary, which this fixes). Host supplies the grid
++ * dimensions (ny, nx, vt), the per-sample Q32 frame-phase increment, and the
++ * frame period in ps for each burst's start phase, all from engine.py's locked
++ * pixel clock. Layout: sum[(half*ncell + cell)*4 + k], cnt[half*ncell + cell]. */
++/* uint32, not uint64. The fold is PSRAM-BANDWIDTH bound, not compute bound: 2.45M hops x
++ * 4 bins x an 8-byte read-modify-write is ~157 MB of scattered PSRAM traffic, which at the
++ * ~58 MB/s PSRAM delivers is the entire 2.8 s fold time (the capture it folds is only
++ * 0.12 s of radio). Halving the accumulator halves that traffic.
++ * Range: each |X|^2 <= ~8.4M (4 samples, 10-bit I/Q), and a cell takes ~9 hops at 600
++ * bursts, ~37 at 2400 -- so at most ~310M, well inside uint32's 4.29e9. */
++static uint32_t *fold_sum;
++static uint32_t *fold_rowmap;   /* vt entries: row -> (row*ny/vt)*nx, kills a divide per hop */
++static uint32_t *fold_cnt;
++static unsigned fold_ny, fold_nx, fold_vt, fold_ncell;
++
++static bool fold4_alloc(unsigned ny, unsigned nx, unsigned vt) {
++    unsigned ncell = ny * nx;
++    if (ny == fold_ny && nx == fold_nx && vt == fold_vt && fold_sum && fold_cnt) return true;
++    heap_caps_free(fold_sum);
++    heap_caps_free(fold_cnt);
++    fold_sum = heap_caps_malloc((size_t)2 * ncell * 4 * sizeof(uint32_t), MALLOC_CAP_SPIRAM);
++    fold_cnt = heap_caps_malloc((size_t)2 * ncell * sizeof(uint32_t), MALLOC_CAP_SPIRAM);
++    heap_caps_free(fold_rowmap);
++    /* INTERNAL RAM on purpose: it is read every hop, so it must not sit in PSRAM. */
++    fold_rowmap = heap_caps_malloc((size_t)vt * sizeof(uint32_t), MALLOC_CAP_INTERNAL);
++    if (fold_rowmap)
++        for (unsigned r = 0; r < vt; r++) fold_rowmap[r] = (r * ny / vt) * nx;
++    if (!fold_sum || !fold_cnt || !fold_rowmap) {
++        heap_caps_free(fold_sum);
++        heap_caps_free(fold_cnt);
++        heap_caps_free(fold_rowmap);
++        fold_sum = NULL;
++        fold_cnt = NULL;
++        fold_rowmap = NULL;
++        fold_ny = fold_nx = fold_vt = fold_ncell = 0;
++        return false;
++    }
++    fold_ny = ny;
++    fold_nx = nx;
++    fold_vt = vt;
++    fold_ncell = ncell;
++    memset(fold_sum, 0, (size_t)2 * ncell * 4 * sizeof(uint32_t));
++    memset(fold_cnt, 0, (size_t)2 * ncell * sizeof(uint32_t));
++    return true;
++}
++
++static void fold4_fold(unsigned n, unsigned half, uint32_t phase, uint32_t inc) {
++    uint32_t *sum = fold_sum + (size_t)half * fold_ncell * 4;
++    uint32_t *cnt = fold_cnt + (size_t)half * fold_ncell;
++    unsigned nx = fold_nx, vt = fold_vt;
++    const uint32_t *rowmap = fold_rowmap;
++    uint32_t half_inc = inc + (inc >> 1); /* ~1.5 samples, to bin at the window centre */
++    for (unsigned j = 0; j + 3 < n; j += 4) {
++        uint32_t w0 = IQ_BUFFER[j], w1 = IQ_BUFFER[j + 1], w2 = IQ_BUFFER[j + 2], w3 = IQ_BUFFER[j + 3];
++        int i0 = (int32_t)(w0 << 22) >> 22, q0 = (int32_t)(w0 << 12) >> 22;
++        int i1 = (int32_t)(w1 << 22) >> 22, q1 = (int32_t)(w1 << 12) >> 22;
++        int i2 = (int32_t)(w2 << 22) >> 22, q2 = (int32_t)(w2 << 12) >> 22;
++        int i3 = (int32_t)(w3 << 22) >> 22, q3 = (int32_t)(w3 << 12) >> 22;
++        int re0 = i0 + i1 + i2 + i3, im0 = q0 + q1 + q2 + q3;
++        int re1 = i0 + q1 - i2 - q3, im1 = q0 - i1 - q2 + i3;
++        int re2 = i0 - i1 + i2 - i3, im2 = q0 - q1 + q2 - q3;
++        int re3 = i0 - q1 - i2 + q3, im3 = q0 + i1 - q2 - i3;
++        uint32_t pc = phase + half_inc;
++        uint64_t fv = (uint64_t)pc * vt;
++        uint32_t row = (uint32_t)(fv >> 32);
++        uint32_t col = (uint32_t)(((uint64_t)(uint32_t)fv * nx) >> 32);
++        uint32_t cell = rowmap[row] + col;
++        uint32_t *s = sum + (size_t)cell * 4;
++        s[0] += (uint32_t)(re0 * re0 + im0 * im0);
++        s[1] += (uint32_t)(re1 * re1 + im1 * im1);
++        s[2] += (uint32_t)(re2 * re2 + im2 * im2);
++        s[3] += (uint32_t)(re3 * re3 + im3 * im3);
++        cnt[cell] += 1u;
++        phase += inc << 2; /* 4 samples per hop */
++    }
++}
++
+ static void handle_command(char *line) {
+     if (burst_version_command(line)) return;
+     if (burst_gpio_command(line)) return;
+@@ -468,12 +611,16 @@ static void handle_command(char *line) {
+     unsigned n;
+     unsigned rate __attribute__((unused)); /* only the diagnostic probes use it */
+     char extra;
++    unsigned acc_arg_nbins = 0, acc_arg_inc = 0, acc_arg_bursts = 0;
++    unsigned long long acc_arg_tframe = 0;
++    unsigned f4_ny = 0, f4_nx = 0, f4_vt = 0, f4_inc_cyc = 0, f4_ref_cyc = 0, f4_phase_ref = 0, f4_rate = 0,
++             f4_bursts = 0;
+     if (!strcmp(line, "CAPS")) {
+         reply("CAPS VERSION GPIO UARTBAUD RXLIMITS SERIALLEASE "
+ #if CONFIG_ESP_SDR_UART_ENABLED
+               "DUALSERIAL "
+ #endif
+-              "TUNEEXT RX40 RX16 LPFANA GAIN HWAGC IQ8 RING SPEC SPECN SPECCAPS SPECSTAT DCT\n");
++              "TUNEEXT RX40 RX16 LPFANA GAIN HWAGC IQ8 RING SPEC SPECN SPECCAPS SPECSTAT DCT FOLD8\n");
+     } else if (sscanf(line, "BANDWIDTH %u %c", &n, &extra) == 1 &&
+                (!n || (n >= RX_BANDWIDTH_MIN && n <= RX_BANDWIDTH_MAX))) {
+         rx_filter = rx_bandwidth_dcap(n);
+@@ -490,6 +637,193 @@ static void handle_command(char *line) {
+                  rom_chip_i2c_readReg(0x67, 0, 5) & 63);
+         reply(answer);
+     }
++    else if (sscanf(line, "CAPRATE %u %u %c", &n, &rate, &extra) == 2 && n <= 200000u &&
++             (rate == 0 || rate == 1 || rate == 6)) {
++        capture_quiet = true;
++        int64_t t0 = esp_timer_get_time();
++        unsigned ok = 0;
++        for (unsigned i = 0; i < n; i++)
++            if (capture(16380, rate, 20)) ok++;
++        int64_t dt = esp_timer_get_time() - t0;
++        capture_quiet = false;
++        char h[80];
++        snprintf(h, sizeof(h), "CAPRATE %u %u %" PRId64 "\n", ok, n, dt);
++        reply(h);
++    }
++    else if (!strcmp(line, "MEMINFO")) {
++        char h[96];
++        snprintf(h, sizeof(h), "MEMINFO int %u psram %u psram_total %u\n",
++                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
++                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
++                 (unsigned)heap_caps_get_total_size(MALLOC_CAP_SPIRAM));
++        reply(h);
++    }
++    /* On-chip accumulator: ACCUM <nbins> <inc_q32> <tframe_ps> <rate> <bursts> */
++    else if (sscanf(line, "ACCUM %u %u %llu %u %u %c", &acc_arg_nbins, &acc_arg_inc, &acc_arg_tframe, &rate,
++                    &acc_arg_bursts, &extra) == 5 &&
++             acc_arg_nbins >= 16u && acc_arg_nbins <= 600000u && acc_arg_tframe > 0ull &&
++             (rate == 0 || rate == 1 || rate == 6)) {
++        if (!accum_alloc(acc_arg_nbins)) {
++            reply("ERR accum_mem\n");
++            return;
++        }
++        capture_quiet = true;
++        int64_t t0 = esp_timer_get_time();
++        unsigned ok = 0;
++        uint64_t folded = 0;
++        for (unsigned b = 0; b < acc_arg_bursts; b++) {
++            if (!capture(16380, rate, 20)) continue;
++            uint64_t caps_ps = (uint64_t)capture_start_us * 1000000ull;
++            uint64_t rem = caps_ps % acc_arg_tframe;
++            uint32_t phase0 = (uint32_t)((double)rem / (double)acc_arg_tframe * 4294967296.0);
++            accum_fold(16380, acc_arg_nbins, phase0, acc_arg_inc);
++            ok++;
++            folded += 16380u;
++        }
++        int64_t dt = esp_timer_get_time() - t0;
++        capture_quiet = false;
++        char h[96];
++        snprintf(h, sizeof(h), "ACCUM %u %u %" PRId64 " %" PRIu64 "\n", ok, acc_arg_bursts, dt, folded);
++        reply(h);
++    } else if (!strcmp(line, "SHIPACCUM")) {
++        if (!acc_sum || !acc_cnt) {
++            reply("ERR accum_none\n");
++            return;
++        }
++        uint32_t crc = esp_rom_crc32_le(0, (const uint8_t *)acc_sum, (size_t)acc_nbins * sizeof(uint64_t));
++        crc = esp_rom_crc32_le(crc, (const uint8_t *)acc_cnt, (size_t)acc_nbins * sizeof(uint32_t));
++        char h[64];
++        snprintf(h, sizeof(h), "ACCDATA %u %08" PRIx32 "\n", acc_nbins, crc);
++        reply(h);
++        (void)burst_serial_send(acc_sum, (size_t)acc_nbins * sizeof(uint64_t));
++        (void)burst_serial_send(acc_cnt, (size_t)acc_nbins * sizeof(uint32_t));
++    } else if (!strcmp(line, "RESETACCUM")) {
++        if (acc_sum && acc_cnt) {
++            memset(acc_sum, 0, (size_t)acc_nbins * sizeof(uint64_t));
++            memset(acc_cnt, 0, (size_t)acc_nbins * sizeof(uint32_t));
++        }
++        reply("OK\n");
++    }
++    /* 4-point spectral fold: FOLD4 <ny> <nx> <vt> <inc_q32> <tframe_ps> <rate> <bursts> */
++    /* Continuous-phase form: FOLD4 <ny> <nx> <vt> <inc_cyc> <ref_cyc> <phase_ref> <rate> <bursts>.
++     * Each burst's start phase is phase_ref + (cc - ref_cyc) * inc_cyc, all mod 2^32
++     * (a frame fraction). The host carries phase_ref forward across chunks from
++     * engine.py's integrated clock, so inc_cyc (the rate) may change between chunks
++     * as the monitor drifts WITHOUT moving the phase origin -> coherent long runs. */
++    else if (sscanf(line, "FOLD4 %u %u %u %u %u %u %u %u %c", &f4_ny, &f4_nx, &f4_vt, &f4_inc_cyc,
++                    &f4_ref_cyc, &f4_phase_ref, &f4_rate, &f4_bursts, &extra) == 8 &&
++             f4_ny >= 1u && f4_ny <= 1125u && f4_nx >= 1u && f4_nx <= 2200u && f4_vt >= 1u &&
++             f4_vt <= 4096u && (size_t)f4_ny * f4_nx <= 400000u && f4_inc_cyc > 0u &&
++             (f4_rate == 0 || f4_rate == 1 || f4_rate == 6)) {
++        if (!fold4_alloc(f4_ny, f4_nx, f4_vt)) {
++            reply("ERR fold_mem\n");
++            return;
++        }
++        /* f4_inc_cyc is the frame-phase fraction per CPU cycle in Q48 (~7e7). A plain
++         * Q32 value (~1074) is too coarse: its rounding error times the ~1e8 cycles
++         * across a chunk drifts ~17 px. Keep Q48 through the multiply, then >> 16 to
++         * Q32. Per-sample step (Q32) = inc_cyc48 * cycles/sample >> 16 (3/6/15 cyc). */
++        uint32_t inc_sample =
++            (uint32_t)(((uint64_t)f4_inc_cyc * (f4_rate == 0 ? 3u : f4_rate == 1 ? 6u : 15u)) >> 16);
++        capture_quiet = true;
++        rx_filter_apply();                 /* once for the whole fold, not once per burst */
++        capture_skip_filter = true;
++        int64_t t0 = esp_timer_get_time();
++        unsigned ok = 0;
++        uint64_t folded = 0;
++        for (unsigned b = 0; b < f4_bursts; b++) {
++            if (!capture(16380, f4_rate, 20)) continue;
++            uint32_t phase0 =
++                f4_phase_ref +
++                (uint32_t)(((uint64_t)(capture_start_cycles - f4_ref_cyc) * f4_inc_cyc) >> 16);
++            fold4_fold(16380, b & 1u, phase0, inc_sample);
++            ok++;
++            folded += 16380u / 4u;
++        }
++        int64_t dt = esp_timer_get_time() - t0;
++        capture_skip_filter = false;
++        rx_filter_restore();
++        capture_quiet = false;
++        char h[96];
++        snprintf(h, sizeof(h), "FOLD4 %u %u %" PRId64 " %" PRIu64 "\n", ok, f4_bursts, dt, folded);
++        reply(h);
++    } else if (!strcmp(line, "SHIPFOLD4")) {
++        if (!fold_sum || !fold_cnt) {
++            reply("ERR fold_none\n");
++            return;
++        }
++        size_t nsum = (size_t)2 * fold_ncell * 4, ncnt = (size_t)2 * fold_ncell;
++        uint32_t crc = esp_rom_crc32_le(0, (const uint8_t *)fold_sum, nsum * sizeof(uint32_t));
++        crc = esp_rom_crc32_le(crc, (const uint8_t *)fold_cnt, ncnt * sizeof(uint32_t));
++        char h[80];
++        snprintf(h, sizeof(h), "FOLD4DATA32 %u %u %u %08" PRIx32 "\n", fold_ny, fold_nx, 4u, crc);
++        reply(h);
++        /* burst_serial_send has a flat 3 s USB deadline, so a multi-MB grid must
++         * go in chunks; each call gets a fresh deadline. 1 MiB at ~1.1 MB/s < 3 s. */
++        const size_t chunk = 1u << 20;
++        const uint8_t *ps = (const uint8_t *)fold_sum;
++        for (size_t off = 0, tot = nsum * sizeof(uint32_t); off < tot; off += chunk)
++            if (!burst_serial_send(ps + off, (tot - off < chunk) ? (tot - off) : chunk)) break;
++        const uint8_t *pcnt = (const uint8_t *)fold_cnt;
++        for (size_t off = 0, tot = ncnt * sizeof(uint32_t); off < tot; off += chunk)
++            if (!burst_serial_send(pcnt + off, (tot - off < chunk) ? (tot - off) : chunk)) break;
++    } else if (!strcmp(line, "SHIPFOLD8")) {
++        /* Same grid as SHIPFOLD4 but quantised before transmit: per (half,bin) scale to the
++         * maximum, then 8 bits per cell, and counts as uint16. Measured 2026-12-22 on a real
++         * grid: 8-bit gives a bit-identical reconstruction (r 0.790, match 0.652, same as
++         * uint64) because the uint64 sums carry ~56 bits of nothing. Payload drops ~4.5x,
++         * which is what makes a live on-chip-folded view practical. */
++        if (!fold_sum || !fold_cnt) {
++            reply("ERR fold_none\n");
++            return;
++        }
++        uint8_t *q = (uint8_t *)heap_caps_malloc((size_t)2 * fold_ncell * 4, MALLOC_CAP_SPIRAM);
++        uint16_t *c16 = (uint16_t *)heap_caps_malloc((size_t)2 * fold_ncell * sizeof(uint16_t), MALLOC_CAP_SPIRAM);
++        if (!q || !c16) {
++            free(q); free(c16);
++            reply("ERR fold_mem\n");
++            return;
++        }
++        double scale[8];
++        for (unsigned h = 0; h < 2; h++)
++            for (unsigned bn = 0; bn < 4; bn++) {
++                uint32_t mx = 0;
++                const uint32_t *src = fold_sum + (size_t)h * fold_ncell * 4;
++                for (size_t i = 0; i < fold_ncell; i++)
++                    if (src[i * 4 + bn] > mx) mx = src[i * 4 + bn];
++                scale[h * 4 + bn] = (double)mx;
++                double inv = mx ? 255.0 / (double)mx : 0.0;
++                uint8_t *dst = q + (size_t)h * fold_ncell * 4;
++                for (size_t i = 0; i < fold_ncell; i++) {
++                    double v = (double)src[i * 4 + bn] * inv;
++                    dst[i * 4 + bn] = (uint8_t)(v < 0 ? 0 : (v > 255 ? 255 : v + 0.5));
++                }
++            }
++        for (size_t i = 0; i < (size_t)2 * fold_ncell; i++)
++            c16[i] = fold_cnt[i] > 65535u ? 65535u : (uint16_t)fold_cnt[i];
++        size_t nq = (size_t)2 * fold_ncell * 4, nc = (size_t)2 * fold_ncell * sizeof(uint16_t);
++        uint32_t crc = esp_rom_crc32_le(0, q, nq);
++        crc = esp_rom_crc32_le(crc, (const uint8_t *)c16, nc);
++        char h8[256];
++        int o = snprintf(h8, sizeof(h8), "FOLD8DATA %u %u %u %08" PRIx32, fold_ny, fold_nx, 4u, crc);
++        for (unsigned i = 0; i < 8; i++)
++            o += snprintf(h8 + o, sizeof(h8) - o, " %.10g", scale[i]);
++        snprintf(h8 + o, sizeof(h8) - o, "\n");
++        reply(h8);
++        const size_t chunk = 1u << 20;
++        for (size_t off = 0; off < nq; off += chunk)
++            if (!burst_serial_send(q + off, (nq - off < chunk) ? (nq - off) : chunk)) break;
++        const uint8_t *pc = (const uint8_t *)c16;
++        for (size_t off = 0; off < nc; off += chunk)
++            if (!burst_serial_send(pc + off, (nc - off < chunk) ? (nc - off) : chunk)) break;
++        free(q); free(c16);
++    } else if (!strcmp(line, "RESETFOLD4")) {
++        if (fold_sum && fold_cnt) {
++            memset(fold_sum, 0, (size_t)2 * fold_ncell * 4 * sizeof(uint32_t));
++            memset(fold_cnt, 0, (size_t)2 * fold_ncell * sizeof(uint32_t));
++        }
++        reply("OK\n");
++    }
+ #ifdef SAMPLE_RATE_PROBE
+     else if (sscanf(line, "RXPROBE %u %u %c", &n, &rate, &extra) == 2 && n < 2048 && rate < 8) {
+         probe_source = n;
+diff --git a/main/targets/esp32s3/sram_guard.ld b/main/targets/esp32s3/sram_guard.ld
+index 0cb0dbf..6097f93 100644
+--- a/main/targets/esp32s3/sram_guard.ld
++++ b/main/targets/esp32s3/sram_guard.ld
+@@ -1,3 +1,3 @@
+ ASSERT(_iram_end <= 0x403a0000, "S3 RF ring overlaps IRAM")
+-ASSERT(_data_end <= 0x3fcb0000, "S3 RF ring overlaps data")
+-ASSERT(_bss_end <= 0x3fcb0000, "S3 RF ring overlaps BSS")
++ASSERT(_data_end <= 0x3fcd0000, "S3 RF ring overlaps data")
++ASSERT(_bss_end <= 0x3fcd0000, "S3 RF ring overlaps BSS")
+diff --git a/sdkconfig.defaults.esp32s3 b/sdkconfig.defaults.esp32s3
+index 9d8f7b0..8937773 100644
+--- a/sdkconfig.defaults.esp32s3
++++ b/sdkconfig.defaults.esp32s3
+@@ -26,3 +26,13 @@ CONFIG_FREERTOS_UNICORE=y
+ CONFIG_ESP_WIFI_STATIC_RX_BUFFER_NUM=4
+ 
+ CONFIG_ESP_SDR_UART_BAUD=2000000
++
++# local: 32 MB octal flash board
++CONFIG_ESPTOOLPY_OCT_FLASH=y
++CONFIG_ESPTOOLPY_FLASHSIZE_32MB=y
++# local: use the 8 MB octal PSRAM (for on-chip image accumulation)
++CONFIG_SPIRAM=y
++CONFIG_SPIRAM_MODE_OCT=y
++CONFIG_SPIRAM_SPEED_80M=y
++CONFIG_SPIRAM_USE_CAPS_ALLOC=y
++CONFIG_SPIRAM_IGNORE_NOTFOUND=y
